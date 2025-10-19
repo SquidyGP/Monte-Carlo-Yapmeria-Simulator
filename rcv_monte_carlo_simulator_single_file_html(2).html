@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>RCV Monte Carlo Simulator — Endorsements & Transfers</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Arial;margin:18px;background:#f7f8fb;color:#0b1220}
+  .card{background:white;border-radius:8px;padding:14px;margin-bottom:12px;box-shadow:0 6px 18px rgba(11,18,32,0.06)}
+  label{display:block;margin-top:8px;font-size:13px}
+  input[type=number],input[type=text],select{padding:6px;margin-right:8px}
+  button{background:#2563eb;color:white;padding:8px 12px;border-radius:6px;border:0;cursor:pointer}
+  .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  .muted{color:#55636f;font-size:13px}
+  canvas{max-width:100%;height:200px}
+  table{width:100%;border-collapse:collapse}
+  th,td{padding:6px;text-align:left}
+  .small{font-size:12px;color:#57606a}
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  .endorse-row{display:flex;gap:8px;align-items:center;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>RCV Monte Carlo Simulator — Endorsements & Transfer Tracking</h2>
+<div class="card">
+  <div class="muted">Enter candidates, alignments, poll counts, and optional endorsements. The simulator samples first-preference uncertainty, models transfers biased by alignment and endorsements, and tracks where eliminated candidates' votes go.</div>
+</div>
+
+<div class="card">
+  <h3>Candidates</h3>
+  <div id="candInputs"></div>
+  <div style="margin-top:8px">
+    <button id="addCandBtn">+ Add candidate</button>
+    <button id="resetBtn" style="background:#6b7280;margin-left:8px">Reset to poll</button>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Endorsements (optional)</h3>
+  <div class="muted">Create endorsements from one candidate (or external actor) to another. Give each a weight (influence). Endorsements are used as soft multipliers on transfer priors.</div>
+  <div id="endorseList"></div>
+  <div style="margin-top:8px">
+    <select id="fromSel"></select>
+    <select id="toSel"></select>
+    <input id="endorseWeight" type="number" step="0.1" value="1" min="0" />
+    <button id="addEndorse">Add endorsement</button>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Simulation settings</h3>
+  <div class="row">
+    <div>
+      <label>Simulations</label>
+      <input id="nsim" type="number" value="20000" min="100" />
+    </div>
+    <div>
+      <label>Exhaustion prior (0–1)</label>
+      <input id="exhaustPrior" type="number" value="0.05" step="0.01" min="0" max="1" />
+    </div>
+    <div>
+      <label>Dirichlet concentration (higher = less random transfers)</label>
+      <input id="concentration" type="number" value="10" min="1" />
+    </div>
+  </div>
+  <div class="row" style="margin-top:8px;align-items:center">
+    <div>
+      <label>Endorsement strength λ (fixed) — or check "sample λ" below to treat it as uncertain</label>
+      <input id="lambdaFixed" type="number" value="0.6" step="0.1" />
+    </div>
+    <div>
+      <label class="small">Sample λ?</label>
+      <input id="sampleLambda" type="checkbox" />
+      <label class="small">If checked, each sim samples λ ~ Normal(mu, sigma)</label>
+    </div>
+    <div>
+      <label class="small">λ mean</label>
+      <input id="lambdaMu" type="number" value="0.6" step="0.1" />
+      <label class="small">λ sd</label>
+      <input id="lambdaSd" type="number" value="0.4" step="0.05" />
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Run</h3>
+  <div class="row">
+    <button id="runBtn">Run simulation</button>
+    <button id="exportBtn" style="background:#059669">Export JSON</button>
+  </div>
+  <div id="summary" class="muted" style="margin-top:8px">No run yet.</div>
+</div>
+
+<div class="card">
+  <h3>Results</h3>
+  <canvas id="bar" width="800" height="200"></canvas>
+  <div id="tableWrap"></div>
+  <h4>Transfer matrix (rows = eliminated candidate; columns = destinations — inclusive of exhausted)</h4>
+  <div id="transferWrap" class="small muted">No run yet.</div>
+</div>
+
+<script>
+// -------------------- Utilities --------------------
+function randGamma(shape){
+  if(shape <= 0) return 0;
+  if(shape < 1){ var u=Math.random(); return randGamma(1+shape)*Math.pow(u,1/shape); }
+  var d=shape-1/3; var c=1/Math.sqrt(9*d);
+  while(true){ var x=normalSample(); var v=1+c*x; if(v<=0) continue; v=v*v*v; var u=Math.random(); if(u<1-0.0331*(x*x)*(x*x)) return d*v; if(Math.log(u)<0.5*x*x + d*(1 - v + Math.log(v))) return d*v; }
+}
+function normalSample(){ var u=0,v=0; while(u===0)u=Math.random(); while(v===0)v=Math.random(); return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v); }
+
+function dirichletSample(alpha){ var xs=[],sum=0; for(var a of alpha){ var g=randGamma(a); xs.push(g); sum+=g; } if(sum===0) return new Array(alpha.length).fill(1/alpha.length); return xs.map(x=>x/sum); }
+
+function randNormal(mu,sd){ return mu + normalSample()*sd; }
+
+// -------------------- State / UI --------------------
+var candData=[
+  {name:'Gun/Bismarck', align:'Left', first:3},
+  {name:'Chilli/Strong', align:'Right', first:9},
+  {name:'Squidy/Wiigee', align:'Left', first:5},
+  {name:'Ahhklt/Raya', align:'Left', first:5}
+];
+
+var endorsements = []; // {from: idx or 'external', to: idx, weight}
+
+function renderCandidates(){
+  var wrap=document.getElementById('candInputs'); wrap.innerHTML='';
+  candData.forEach((c,i)=>{
+    var div=document.createElement('div'); div.className='row';
+    div.style.marginBottom='6px';
+    div.innerHTML = `
+      <div style="min-width:220px"><label>Candidate name</label><input type=text id='name_${i}' value='${c.name}' /></div>
+      <div><label>Alignment</label><select id='align_${i}'><option ${c.align==='Left'?'selected':''}>Left</option><option ${c.align==='Right'?'selected':''}>Right</option></select></div>
+      <div><label>First prefs (count)</label><input type=number id='first_${i}' value='${c.first}' min=0 /></div>
+      <div style='align-self:end'><button onclick='removeCandidate(${i})' style='background:#dc2626'>Remove</button></div>`;
+    wrap.appendChild(div);
+  });
+  refreshEndorseSelectors();
+}
+
+function refreshEndorseSelectors(){
+  var fromSel=document.getElementById('fromSel'); var toSel=document.getElementById('toSel');
+  fromSel.innerHTML=''; toSel.innerHTML='';
+  // allow external as a from (external actor)
+  var opt=document.createElement('option'); opt.value='external'; opt.textContent='(external actor)'; fromSel.appendChild(opt);
+  candData.forEach((c,i)=>{ var o1=document.createElement('option'); o1.value=i; o1.textContent=c.name; fromSel.appendChild(o1); var o2=document.createElement('option'); o2.value=i; o2.textContent=c.name; toSel.appendChild(o2); });
+}
+
+function renderEndorseList(){
+  var wrap=document.getElementById('endorseList'); wrap.innerHTML='';
+  endorsements.forEach((e,i)=>{
+    var div=document.createElement('div'); div.className='endorse-row';
+    var fromLabel = (e.from==='external')? '(external)' : candData[e.from]?.name || '(deleted)';
+    var toLabel = candData[e.to]?.name || '(deleted)';
+    div.innerHTML = `<div><b>${fromLabel}</b> → <b>${toLabel}</b></div><div>weight: ${e.weight}</div><div><button onclick='removeEndorse(${i})' style='background:#dc2626'>Remove</button></div>`;
+    wrap.appendChild(div);
+  });
+}
+
+function removeCandidate(i){ candData.splice(i,1); renderCandidates(); renderEndorseList(); }
+function removeEndorse(i){ endorsements.splice(i,1); renderEndorseList(); }
+
+document.getElementById('addCandBtn').addEventListener('click', ()=>{ candData.push({name:'New Candidate', align:'Left', first:0}); renderCandidates(); });
+
+document.getElementById('addEndorse').addEventListener('click', ()=>{
+  var from=document.getElementById('fromSel').value;
+  var to=parseInt(document.getElementById('toSel').value);
+  var weight=parseFloat(document.getElementById('endorseWeight').value)||1;
+  if(to>=0){ endorsements.push({from: from==='external' ? 'external' : parseInt(from), to: to, weight: weight}); renderEndorseList(); }
+});
+
+document.getElementById('resetBtn').addEventListener('click', ()=>{ candData=[{name:'Gun/Bismarck',align:'Left',first:3},{name:'Chilli/Strong',align:'Right',first:9},{name:'Squidy/Wiigee',align:'Left',first:5},{name:'Ahhklt/Raya',align:'Left',first:5}]; endorsements=[]; renderCandidates(); renderEndorseList(); });
+
+renderCandidates(); renderEndorseList();
+
+// -------------------- Simulation --------------------
+function buildBaseAttractiveness(top2Counts){
+  // if user didn't provide top2, we fallback to first prefs + 1
+  return candData.map((c,i)=> (c.top2||0) + 1 );
+}
+
+function computeEndorsementMatrix(){
+  // endorsements array -> map from 'from' index (or 'external') to object {toIdx:score}
+  var map = {};
+  endorsements.forEach(e=>{
+    var key = (e.from==='external')? 'external' : e.from;
+    if(!map[key]) map[key] = {};
+    map[key][e.to] = (map[key][e.to] || 0) + e.weight;
+  });
+  return map;
+}
+
+function simulateOne(cands, firstAlpha, endorsemap, params){
+  var k=cands.length;
+  var p = dirichletSample(firstAlpha);
+  var mass = p.slice();
+  var remaining = cands.map((_,i)=>i);
+  // transfer log: per-eliminated candidate add flows into destinations (including exhausted)
+  var transferFlowsThisRun = [];
+  for(var i=0;i<k;i++) transferFlowsThisRun[i] = new Array(k+1).fill(0); // last col = exhausted
+
+  while(true){
+    var total = remaining.reduce((s,i)=> s + mass[i], 0);
+    for(var i of remaining){ if(mass[i] > 0.5 * total) return {winner:i, flows: transferFlowsThisRun}; }
+    // eliminate lowest
+    var lowest = remaining.reduce((a,b)=> mass[a] <= mass[b] ? a : b);
+    var elimMass = mass[lowest];
+    // build base attractiveness b_j = top2 (if present) + 1
+    var b = remaining.filter(j=> j!==lowest).map(j=> (cands[j].top2 || 0) + 1 );
+    // apply endorsement weights: endorsements from eliminated candidate
+    var E = {};
+    // endorsements from precise candidate
+    if(endorsemap[lowest]) Object.assign(E, endorsemap[lowest]);
+    // endorsements from external actors (applied similarly)
+    if(endorsemap['external']){ Object.keys(endorsermap['external']).forEach(k2=>{ E[k2] = (E[k2]||0) + endorsermap['external'][k2]; }); }
+
+    // compute lambda
+    var lambda = params.sampleLambda ? Math.max(0, randNormal(params.lambdaMu, params.lambdaSd)) : params.lambdaFixed;
+    // weights for targets
+    var weights = [];
+    var targets = [];
+    // favor same-alignment with a bias factor
+    var sameBias = 5; var otherBias = 1;
+    for(var j of remaining){ if(j===lowest) continue; var base = (cands[j].top2 || 0) + 1; var alignFactor = (cands[j].align === cands[lowest].align) ? sameBias : otherBias; var endors = E[j] || 0; var w = base * alignFactor * Math.exp(lambda * endors); weights.push(w); targets.push(j); }
+    // exhaustion
+    var exhaustWeight = params.exhaustPrior * 5 + 1;
+    weights.push(exhaustWeight); targets.push('exhaust');
+    // convert to alphas using concentration
+    var sumW = weights.reduce((a,b)=>a+b,0);
+    var alphas = weights.map(w => Math.max(0.0001, (w / sumW) * params.concentration));
+    var trans = dirichletSample(alphas);
+    // apply transfers
+    for(var t=0;t<targets.length;t++){
+      var dest = targets[t]; var amount = elimMass * trans[t];
+      if(dest === 'exhaust'){
+        transferFlowsThisRun[lowest][k] += amount;
+      } else {
+        mass[dest] += amount;
+        transferFlowsThisRun[lowest][dest] += amount;
+      }
+    }
+    mass[lowest] = 0;
+    remaining = remaining.filter(x=> x!==lowest);
+    if(remaining.length===0) return {winner:null, flows:transferFlowsThisRun};
+  }
+}
+
+function runSim(nsim){
+  var k = candData.length;
+  var firstCounts = candData.map(c=> parseFloat(document.getElementById('first_' + candData.indexOf(c)).value) || c.first || 0);
+  // handle index changes: rebuild candData from inputs
+  candData = candData.map((c,i)=>({ name: document.getElementById('name_'+i).value, align: document.getElementById('align_'+i).value, first: parseFloat(document.getElementById('first_'+i).value) || 0, top2: c.top2 }));
+  var firstAlpha = candData.map(c=> (c.first || 0) + 1);
+  var endorsemap = computeEndorsementMatrix();
+  var params = {
+    exhaustPrior: parseFloat(document.getElementById('exhaustPrior').value) || 0.05,
+    concentration: parseFloat(document.getElementById('concentration').value) || 10,
+    sampleLambda: document.getElementById('sampleLambda').checked,
+    lambdaFixed: parseFloat(document.getElementById('lambdaFixed').value) || 0.6,
+    lambdaMu: parseFloat(document.getElementById('lambdaMu').value) || 0.6,
+    lambdaSd: parseFloat(document.getElementById('lambdaSd').value) || 0.4
+  };
+
+  // aggregate results
+  var wins = new Array(k).fill(0);
+  var transferSums = [];
+  for(var i=0;i<k;i++) transferSums[i] = new Array(k+1).fill(0);
+
+  for(var s=0;s<nsim;s++){
+    var out = simulateOne(candData, firstAlpha, endorsemap, params);
+    if(out.winner !== null) wins[out.winner]++;
+    // accumulate transfer flows
+    for(var i=0;i<k;i++){
+      for(var j=0;j<k+1;j++) transferSums[i][j] += out.flows[i][j];
+    }
+  }
+
+  // normalize wins
+  var winProbs = wins.map(x=> x / nsim);
+  // normalize transfer matrix rows by total eliminated mass (sum of flows from that candidate)
+  var transferMatrix = transferSums.map(row => {
+    var rowSum = row.reduce((a,b)=>a+b,0);
+    return rowSum>0 ? row.map(v=> v / rowSum) : row.map(v=>0);
+  });
+
+  return {winProbs: winProbs, transferMatrix: transferMatrix, wins: wins, nsim: nsim};
+}
+
+// -------------------- UI actions --------------------
+function drawBar(labels, values){
+  var can=document.getElementById('bar'); var ctx=can.getContext('2d'); ctx.clearRect(0,0,can.width,can.height);
+  var w=can.width, h=can.height, pad=30; var maxv=Math.max(...values,0.001);
+  var barW=(w-pad*2)/values.length*0.6; var gap=((w-pad*2)/values.length)-barW;
+  ctx.textBaseline='bottom'; ctx.font='13px system-ui';
+  for(var i=0;i<values.length;i++){
+    var x=pad + i*(barW+gap)+gap/2; var barH = (values[i] / maxv) * (h - 70);
+    ctx.fillStyle='#2563eb'; ctx.fillRect(x, h-40-barH, barW, barH);
+    ctx.fillStyle='#081126'; ctx.fillText((values[i]*100).toFixed(1)+'%', x, h-18);
+    ctx.fillText(labels[i].substring(0,18), x, h-44);
+  }
+}
+
+function showResults(res){
+  var labels = candData.map(c=>c.name);
+  drawBar(labels, res.winProbs);
+  var wrap=document.getElementById('tableWrap');
+  var html='<table class="card"><thead><tr><th>Candidate</th><th>Alignment</th><th>First prefs</th><th>Win probability</th></tr></thead><tbody>';
+  for(var i=0;i<labels.length;i++) html += `<tr><td>${labels[i]}</td><td>${candData[i].align}</td><td>${candData[i].first}</td><td>${(res.winProbs[i]*100).toFixed(2)}%</td></tr>`;
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+  // transfer matrix
+  var twrap = document.getElementById('transferWrap');
+  var k = candData.length; var header = '<table class="card"><thead><tr><th>From → To</th>';
+  for(var j=0;j<k;j++) header += `<th>${candData[j].name}</th>`; header += '<th>Exhausted</th></tr></thead><tbody>';
+  var body = '';
+  for(var i=0;i<k;i++){
+    body += `<tr><td>${candData[i].name}</td>`;
+    for(var j=0;j<k;j++) body += `<td>${(res.transferMatrix[i][j]*100).toFixed(1)}%</td>`;
+    body += `<td>${(res.transferMatrix[i][k]*100).toFixed(1)}%</td></tr>`;
+  }
+  twrap.innerHTML = header + body + '</tbody></table>';
+}
+
+// run button
+document.getElementById('runBtn').addEventListener('click', ()=>{
+  var nsim = parseInt(document.getElementById('nsim').value) || 10000;
+  document.getElementById('summary').textContent = 'Running ' + nsim + ' simulations...';
+  setTimeout(()=>{
+    var res = runSim(nsim);
+    document.getElementById('summary').textContent = `Done — ${res.nsim} trials. (Show transfer matrix below)`;
+    showResults(res);
+  }, 20);
+});
+
+// export JSON
+document.getElementById('exportBtn').addEventListener('click', ()=>{
+  var nsim = parseInt(document.getElementById('nsim').value) || 10000;
+  var res = runSim( Math.min(nsim, 2000) ); // quick export run (avoid huge export)
+  var payload = {candData: candData, endorsements: endorsements, results: res};
+  var blob = new Blob([JSON.stringify(payload, null, 2)], {type:'application/json'});
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a'); a.href = url; a.download = 'rcv_sim_export.json'; a.click();
+});
+
+// initial selectors
+refreshEndorseSelectors();
+</script>
+</body>
+</html>
