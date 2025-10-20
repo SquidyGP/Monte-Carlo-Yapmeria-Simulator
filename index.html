@@ -130,7 +130,7 @@ function renderCandidates(){
     div.style.marginBottom='6px';
     div.innerHTML = `
       <div style="min-width:220px"><label>Candidate name</label><input type=text id='name_${i}' value='${c.name}' /></div>
-      <div><label>Alignment</label><select id='align_${i}'><option ${c.align==='Left'?'selected':''}>Left</option><option ${c.align==='Right'?'selected':''}>Right</option></select></div>
+      <div><label>Alignment</label><select id='align_${i}'><option ${c.align==='Left'?'selected':''}>Left</option><option ${c.align==='Centre'?'selected':''}>Centre</option><option ${c.align==='Right'?'selected':''}>Right</option></select></div>
       <div><label>First prefs (count)</label><input type=number id='first_${i}' value='${c.first}' min=0 /></div>
       <div style='align-self:end'><button onclick='removeCandidate(${i})' style='background:#dc2626'>Remove</button></div>`;
     wrap.appendChild(div);
